@@ -208,8 +208,8 @@ def write_summary(book, expenses, ranges, category_ids):
     sheet.cell(total_row, 3, f"=SUM(C6:C{len(month_names) + 5})").number_format = MONEY_FORMAT
     for cell in sheet[total_row][1:3]:
         cell.border = Border(top=Side(style="thin", color="CDD6DD"))
-    put(sheet, total_row + 2, 2, "Negative amounts are refunds.")
-    put(sheet, total_row + 3, 2, "One currency. No conversion.")
+    put(sheet, total_row + 2, 2, "Refunds")
+    put(sheet, total_row + 2, 3, "Negative expenses")
     sheet.column_dimensions.group("G", hidden=True)
 
 
@@ -261,7 +261,7 @@ def format_workbook(book):
                 title = cell.row == 2
                 header = cell.row == 5
                 cell.font = Font(name=FONT, size=14 if title else 10,
-                                 bold=title or header, color="233B50" if title or header else "222222")
+                                 bold=title or header or sheet.cell(cell.row, 2).value == "Total", color="233B50" if title or header else "222222")
                 alignment = "center" if header else "right" if cell.data_type in ["n", "f"] else "left"
                 cell.alignment = Alignment(vertical="center", horizontal=alignment)
             if row[0].row >= 5:
