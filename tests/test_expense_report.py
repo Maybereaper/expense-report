@@ -172,6 +172,7 @@ class ExpenseReportTests(unittest.TestCase):
             ["2026-01-02", "Refund", long_category, "-0.10", "001"],
             ["2026-01-03", "Paper", "1", "20.00", "1"],
             ["2026-01-04", "Pen", "001", "2.00", "001"],
+            ["2026-01-08", "Shared category in another center", "1", "3.00", "001"],
             ["2026-01-05", "Question", "?", "0.30", "Other"],
             ["2026-01-06", "Tilde", "~", "0.40", "Other"],
             ["2026-01-07", "Literal error label", "#VALUE!", "0.50", "Other"],
@@ -199,20 +200,22 @@ class ExpenseReportTests(unittest.TestCase):
 
         book = calculate(self.output, "calculated")
         summary = book["Summary"]
-        self.assertEqual([summary[f"C{row}"].value for row in [6, 7]], [33.2, 5])
+        self.assertEqual([summary[f"C{row}"].value for row in [6, 7]], [36.2, 5])
         category_totals = {summary.cell(row, 5).value: summary.cell(row, 6).value for row in range(6, 13)}
-        self.assertEqual(category_totals, {long_category: 10, "1": 20, "001": 2, "?": 0.3,
+        self.assertEqual(category_totals, {long_category: 10, "1": 23, "001": 2, "?": 0.3,
                                           "~": 0.4, "#VALUE!": 0.5, "Travel": 5})
         centers = book["Cost centers"]
         center_totals = {(centers.cell(row, 2).value, centers.cell(row, 3).value): centers.cell(row, 4).value
                          for row in range(6, centers.max_row + 1)}
-        self.assertEqual(center_totals[("2026-01", "001")], 12)
+        self.assertEqual(center_totals[("2026-01", "001")], 15)
         self.assertEqual(center_totals[("2026-01", "1")], 20)
         sheet = book["Budget"]
         budget_rows = {(sheet.cell(row, 2).value, sheet.cell(row, 3).value, sheet.cell(row, 4).value): row
                        for row in range(6, sheet.max_row + 1)}
         long_row = budget_rows[("2026-01", "001", long_category)]
         self.assertEqual([sheet.cell(long_row, col).value for col in [5, 6, 7, 8]], [0, 10, -10, "Over budget"])
+        row = budget_rows[("2026-01", "1", "1")]
+        self.assertEqual(sheet.cell(row, 6).value, 20)
         row = budget_rows[("2026-01", "001", "001")]
         self.assertEqual(sheet.cell(row, 8).value, "No budget")
         row = budget_rows[("2026-02", "B", "Equipment")]
@@ -228,9 +231,9 @@ class ExpenseReportTests(unittest.TestCase):
         editable.save(edited)
         editable.close()
         book = calculate(edited, "edited-calculated")
-        self.assertEqual(book["Summary"]["C6"].value, 35.2)
+        self.assertEqual(book["Summary"]["C6"].value, 38.2)
         self.assertEqual(book["Budget"].cell(long_row, 7).value, 2)
-        self.assertEqual(book["Cost centers"]["D6"].value, 14)
+        self.assertEqual(book["Cost centers"]["D6"].value, 17)
         book.close()
 
 
