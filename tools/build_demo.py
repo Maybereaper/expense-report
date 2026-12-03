@@ -4,6 +4,7 @@ import csv
 import json
 import subprocess
 import textwrap
+import xml.etree.ElementTree as ET
 from decimal import Decimal
 from pathlib import Path
 
@@ -92,8 +93,31 @@ def build_video():
 
 def main():
     for page, name in enumerate(["summary", "transactions", "cost-centers", "budget"], 1):
+        path = ROOT / f"{name}.svg"
         subprocess.run(["pdftocairo", "-f", str(page), "-l", str(page), "-svg",
-                        str(ROOT / "expense-report.pdf"), str(ROOT / f"{name}.svg")], check=True)
+                        str(ROOT / "expense-report.pdf"), str(path)], check=True)
+        with Image.open(ROOT / f"preview-{page}.png") as source:
+            source = source.convert("RGB")
+            bbox = ImageChops.difference(source, Image.new("RGB", source.size, "white")).getbbox()
+            if bbox is None:
+                raise RuntimeError(f"Report page {page} is empty")
+            tree = ET.parse(path)
+            root = tree.getroot()
+            _, _, page_width, page_height = map(float, root.attrib["viewBox"].split())
+            left = max(0, bbox[0] - 14) * page_width / source.width
+            top = max(0, bbox[1] - 14) * page_height / source.height
+            right = min(source.width, bbox[2] + 14) * page_width / source.width
+            bottom = min(source.height, bbox[3] + 14) * page_height / source.height
+        width, height = right - left, bottom - top
+        root.set("viewBox", f"{left} {top} {width} {height}")
+        root.set("width", f"{width}pt")
+        root.set("height", f"{height}pt")
+        namespace = "http://www.w3.org/2000/svg"
+        ET.register_namespace("", namespace)
+        ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+        root.insert(0, ET.Element(f"{{{namespace}}}rect", x=str(left), y=str(top),
+                                 width=str(width), height=str(height), fill="white"))
+        tree.write(path, encoding="utf-8", xml_declaration=True)
     build_video()
     print("Saved four report previews and a silent 50-second walkthrough.")
 
