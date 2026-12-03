@@ -23,8 +23,8 @@ jobs:
           - os: windows-latest
             python: '3.13'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Install report dependency
@@ -46,7 +46,7 @@ jobs:
           pdftoppm -png -scale-to 1600 sample-report/expense-report.pdf sample-report/preview
       - name: Save workbook and previews
         if: runner.os == 'Linux' && matrix.python == '3.13'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sample-report
           path: |
