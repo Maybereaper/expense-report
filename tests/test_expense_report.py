@@ -1,4 +1,5 @@
 import contextlib
+import csv
 import io
 import shutil
 import subprocess
@@ -7,6 +8,7 @@ import unittest
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from openpyxl import load_workbook
 
@@ -75,7 +77,7 @@ class ExpenseReportTests(unittest.TestCase):
     def test_missing_budget_is_not_zero(self):
         book = self.build()
         sheet = book["Budget"]
-        values = {(sheet.cell(row, 2).value, sheet.cell(row, 3).value): sheet.cell(row, 4).value
+        values = {(sheet.cell(row, 2).value, sheet.cell(row, 4).value): sheet.cell(row, 5).value
                   for row in range(6, 9)}
         self.assertEqual(values[("2026-01", "Office")], 0)
         self.assertIsNone(values[("2026-02", "Software")])
@@ -97,7 +99,7 @@ class ExpenseReportTests(unittest.TestCase):
         self.assertIsInstance(book["Transactions"]["B6"].value, datetime)
         self.assertEqual(book["Transactions"]["E6"].value, 0.1)
         self.assertEqual(book["Summary"]["C6"].data_type, "f")
-        self.assertEqual(book["Transactions"].auto_filter.ref, "B5:F8")
+        self.assertEqual(book["Transactions"].auto_filter.ref, "B5:I8")
         self.assertFalse(book["Summary"].sheet_view.showGridLines)
         book.close()
 
@@ -125,15 +127,65 @@ class ExpenseReportTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "inconsistent category"):
             create_report(load_expenses(path), [], "EUR", self.output)
 
+    def test_optional_cost_centers_and_legacy_defaults(self):
+        self.assertTrue(all(item.cost_center == "Unassigned" for item in load_expenses(self.expenses)))
+        path = self.write("centers.csv", "date,description,category,amount,cost_center\n"
+                          "2026-01-01,Paper,Office,2,Operations\n2026-01-02,Pen,Office,1,\n")
+        rows = load_expenses(path)
+        self.assertEqual([item.cost_center for item in rows], ["Operations", "Unassigned"])
+        create_report(rows, [], "EUR", self.output)
+        book = load_workbook(self.output)
+        self.assertIn("Cost centers", book.sheetnames)
+        self.assertFalse(book.calculation.iterate)
+        book.close()
+
+    def test_budgets_are_unique_within_each_cost_center(self):
+        path = self.write("centers-budget.csv", "month,category,amount,cost_center\n"
+                          "2026-01,Office,10,Operations\n2026-01,Office,20,Sales\n")
+        self.assertEqual(len(load_budgets(path)), 2)
+        with path.open("a", encoding="utf-8") as target:
+            target.write("2026-01,office,30,operations\n")
+        with self.assertRaisesRegex(InputError, "duplicate"):
+            load_budgets(path)
+
+    def test_invalid_xml_characters_and_long_labels_are_rejected(self):
+        for category in ["a" * 201, "invalid\ufffe"]:
+            with self.subTest(category=category), self.assertRaises(InputError):
+                path = self.write("bad-label.csv", "date,description,category,amount\n"
+                                  f"2026-01-01,Paper,{category},2\n")
+                load_expenses(path)
+
+    def test_failed_save_keeps_the_existing_report(self):
+        self.output.write_bytes(b"original report")
+        with patch("expense_report.Workbook.save", side_effect=OSError("disk full")):
+            result, _, err = self.run_cli("--force")
+        self.assertEqual(result, 1)
+        self.assertIn("disk full", err)
+        self.assertEqual(self.output.read_bytes(), b"original report")
+        self.assertEqual(list(self.root.glob("*.xlsx")), [self.output])
+
     @unittest.skipUnless(shutil.which("libreoffice"), "LibreOffice is needed to check calculated results")
-    def test_calculated_totals_budgets_wildcards_and_edits(self):
-        self.expenses = self.write("literal-categories.csv", "date,description,category,amount\n"
-                                   "2026-01-01,Hosting,Soft*ware,10.10\n"
-                                   "2026-01-02,Refund,Soft*ware,-0.10\n"
-                                   "2026-01-03,Paper,SoftXware,20.00\n"
-                                   "2026-02-01,Trip,Travel,5.00\n")
-        self.budgets = self.write("limits.csv", "month,category,amount\n"
-                                  "2026-01,Soft*ware,0.00\n2026-02,Equipment,15.00\n")
+    def test_calculated_totals_budgets_literal_labels_and_edits(self):
+        long_category = "*" * 200
+        rows = [
+            ["2026-01-01", "Hosting", long_category, "10.10", "001"],
+            ["2026-01-02", "Refund", long_category, "-0.10", "001"],
+            ["2026-01-03", "Paper", "1", "20.00", "1"],
+            ["2026-01-04", "Pen", "001", "2.00", "001"],
+            ["2026-01-05", "Question", "?", "0.30", "Other"],
+            ["2026-01-06", "Tilde", "~", "0.40", "Other"],
+            ["2026-01-07", "Literal error label", "#VALUE!", "0.50", "Other"],
+            ["2026-02-01", "Trip", "Travel", "5.00", "B"],
+        ]
+        with self.expenses.open("w", newline="", encoding="utf-8") as target:
+            writer = csv.writer(target)
+            writer.writerow(["date", "description", "category", "amount", "cost_center"])
+            writer.writerows(rows)
+        with self.budgets.open("w", newline="", encoding="utf-8") as target:
+            writer = csv.writer(target)
+            writer.writerow(["month", "category", "amount", "cost_center"])
+            writer.writerows([["2026-01", long_category, "0.00", "001"],
+                              ["2026-01", "1", "25.00", "1"], ["2026-02", "Equipment", "15.00", "B"]])
         self.build().close()
 
         def calculate(source, folder):
@@ -147,30 +199,38 @@ class ExpenseReportTests(unittest.TestCase):
 
         book = calculate(self.output, "calculated")
         summary = book["Summary"]
-        self.assertEqual([summary[f"C{row}"].value for row in [6, 7]], [30, 5])
-        category_totals = {summary.cell(row, 5).value: summary.cell(row, 6).value for row in range(6, 9)}
-        self.assertEqual(category_totals, {"Soft*ware": 10, "SoftXware": 20, "Travel": 5})
+        self.assertEqual([summary[f"C{row}"].value for row in [6, 7]], [33.2, 5])
+        category_totals = {summary.cell(row, 5).value: summary.cell(row, 6).value for row in range(6, 13)}
+        self.assertEqual(category_totals, {long_category: 10, "1": 20, "001": 2, "?": 0.3,
+                                          "~": 0.4, "#VALUE!": 0.5, "Travel": 5})
+        centers = book["Cost centers"]
+        center_totals = {(centers.cell(row, 2).value, centers.cell(row, 3).value): centers.cell(row, 4).value
+                         for row in range(6, centers.max_row + 1)}
+        self.assertEqual(center_totals[("2026-01", "001")], 12)
+        self.assertEqual(center_totals[("2026-01", "1")], 20)
         sheet = book["Budget"]
-        budget_rows = {(sheet.cell(row, 2).value, sheet.cell(row, 3).value): row for row in range(6, 10)}
-        row = budget_rows[("2026-01", "Soft*ware")]
-        self.assertEqual([sheet.cell(row, col).value for col in [4, 5, 6, 7]], [0, 10, -10, "Over budget"])
-        row = budget_rows[("2026-01", "SoftXware")]
-        self.assertEqual(sheet.cell(row, 7).value, "No budget")
-        row = budget_rows[("2026-02", "Equipment")]
-        self.assertEqual(sheet.cell(row, 5).value, 0)
+        budget_rows = {(sheet.cell(row, 2).value, sheet.cell(row, 3).value, sheet.cell(row, 4).value): row
+                       for row in range(6, sheet.max_row + 1)}
+        long_row = budget_rows[("2026-01", "001", long_category)]
+        self.assertEqual([sheet.cell(long_row, col).value for col in [5, 6, 7, 8]], [0, 10, -10, "Over budget"])
+        row = budget_rows[("2026-01", "001", "001")]
+        self.assertEqual(sheet.cell(row, 8).value, "No budget")
+        row = budget_rows[("2026-02", "B", "Equipment")]
+        self.assertEqual(sheet.cell(row, 6).value, 0)
         for sheet in book:
             for cells in sheet:
                 self.assertFalse(any(cell.data_type == "e" for cell in cells))
         book.close()
         editable = load_workbook(self.output)
         editable["Transactions"]["E6"] = 12.10
-        editable["Budget"]["D6"] = 14
+        editable["Budget"].cell(long_row, 5, 14)
         edited = self.root / "edited.xlsx"
         editable.save(edited)
         editable.close()
         book = calculate(edited, "edited-calculated")
-        self.assertEqual(book["Summary"]["C6"].value, 32)
-        self.assertEqual(book["Budget"]["F6"].value, 2)
+        self.assertEqual(book["Summary"]["C6"].value, 35.2)
+        self.assertEqual(book["Budget"].cell(long_row, 7).value, 2)
+        self.assertEqual(book["Cost centers"]["D6"].value, 14)
         book.close()
 
 
