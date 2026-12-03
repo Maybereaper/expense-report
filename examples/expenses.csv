@@ -1,0 +1,20 @@
+date,description,category,amount
+2026-09-02,Shared workspace,Workspace,180.00
+2026-09-04,Internet subscription,Utilities,35.00
+2026-09-08,Train to client meeting,Travel,24.80
+2026-09-12,Cloud hosting,Software,18.50
+2026-09-16,Office supplies,Office,42.30
+2026-09-22,Returned stationery,Office,-8.00
+2026-09-28,Local transport,Travel,12.40
+2026-10-02,Shared workspace,Workspace,180.00
+2026-10-04,Internet subscription,Utilities,35.00
+2026-10-08,Cloud hosting,Software,21.70
+2026-10-13,Train to client meeting,Travel,36.50
+2026-10-19,Printer paper,Office,16.90
+2026-10-27,Replacement keyboard,Equipment,49.90
+2026-11-02,Shared workspace,Workspace,180.00
+2026-11-04,Internet subscription,Utilities,35.00
+2026-11-08,Cloud hosting,Software,22.40
+2026-11-14,Client visit,Travel,48.60
+2026-11-20,Office supplies,Office,29.75
+2026-11-24,Hosting credit,Software,-5.00
