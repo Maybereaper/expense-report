@@ -77,15 +77,17 @@ def build_video():
     manifest.append(f"file 'scene-{len(scenes) - 1}.png'")
     (ROOT / "scenes.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8")
     subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(ROOT / "scenes.txt"),
-                    "-vf", "fps=25,format=yuv420p", "-c:v", "libx264", "-movflags", "+faststart",
+                    "-vf", "tpad=stop_mode=clone:stop_duration=1,fps=25,format=yuv420p", "-t", "50",
+                    "-c:v", "libx264", "-movflags", "+faststart",
                     str(ROOT / "walkthrough.mp4")], check=True, capture_output=True, timeout=120)
     probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=width,height,codec_type",
                             "-of", "json", str(ROOT / "walkthrough.mp4")],
                            check=True, capture_output=True, text=True, timeout=10)
     metadata = json.loads(probe.stdout)
     video = next(stream for stream in metadata["streams"] if stream["codec_type"] == "video")
+    print(f"Walkthrough: {video['width']}x{video['height']}, {metadata['format']['duration']} seconds")
     if (video["width"], video["height"]) != (WIDTH, HEIGHT) or not 50 <= float(metadata["format"]["duration"]) <= 50.2:
-        raise RuntimeError("Walkthrough dimensions or duration are incorrect")
+        raise RuntimeError(f"Walkthrough metadata is incorrect: {metadata}")
 
 
 def main():
