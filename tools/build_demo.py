@@ -1,6 +1,7 @@
 """Build report previews and a silent walkthrough from the CI-generated PDF."""
 
 import csv
+import json
 import subprocess
 import textwrap
 from decimal import Decimal
@@ -77,7 +78,14 @@ def build_video():
     (ROOT / "scenes.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8")
     subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(ROOT / "scenes.txt"),
                     "-vf", "fps=25,format=yuv420p", "-c:v", "libx264", "-movflags", "+faststart",
-                    str(ROOT / "walkthrough.mp4")], check=True, capture_output=True)
+                    str(ROOT / "walkthrough.mp4")], check=True, capture_output=True, timeout=120)
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=width,height,codec_type",
+                            "-of", "json", str(ROOT / "walkthrough.mp4")],
+                           check=True, capture_output=True, text=True, timeout=10)
+    metadata = json.loads(probe.stdout)
+    video = next(stream for stream in metadata["streams"] if stream["codec_type"] == "video")
+    if (video["width"], video["height"]) != (WIDTH, HEIGHT) or not 50 <= float(metadata["format"]["duration"]) <= 50.2:
+        raise RuntimeError("Walkthrough dimensions or duration are incorrect")
 
 
 def main():
