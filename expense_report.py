@@ -263,6 +263,8 @@ def format_workbook(book):
                 cell.font = Font(name=FONT, size=14 if title else 10,
                                  bold=title or header or sheet.cell(cell.row, 2).value == "Total", color="233B50" if title or header else "222222")
                 alignment = "center" if header else "right" if cell.data_type in ["n", "f"] else "left"
+                if sheet.title == "Transactions" and cell.column == 6 and cell.row >= DATA_ROW:
+                    alignment = "center"
                 cell.alignment = Alignment(vertical="center", horizontal=alignment)
             if row[0].row >= 5:
                 sheet.row_dimensions[row[0].row].height = 14
