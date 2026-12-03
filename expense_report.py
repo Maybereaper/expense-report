@@ -11,11 +11,17 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from openpyxl import Workbook
+from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.worksheet.page import PageMargins
 from openpyxl.workbook.properties import CalcProperties
 
 MONEY_FORMAT = '#,##0.00;[Red](#,##0.00);0.00'
+FONT = "Helvetica Neue"
+DATA_ROW = 6
+# Keep the largest supported report within Excel's useful numeric precision.
 MAX_ROWS = 50_000
+DEFAULT_CENTER = "Unassigned"
 
 
 class InputError(ValueError):
@@ -28,6 +34,7 @@ class Expense:
     description: str
     category: str
     amount: Decimal
+    cost_center: str = DEFAULT_CENTER
 
 
 @dataclass(frozen=True)
@@ -35,14 +42,15 @@ class Budget:
     month: str
     category: str
     amount: Decimal
+    cost_center: str = DEFAULT_CENTER
 
 
 def read_rows(path, columns):
     with Path(path).open(newline="", encoding="utf-8-sig") as source:
         reader = csv.DictReader(source, strict=True)
         try:
-            if reader.fieldnames != columns:
-                raise InputError(f"{path}: expected header {','.join(columns)}")
+            if reader.fieldnames not in [columns, columns + ["cost_center"]]:
+                raise InputError(f"{path}: expected header {','.join(columns)} with optional trailing cost_center")
             for count, row in enumerate(reader, 1):
                 location = f"{path}: line {reader.line_num}"
                 if count > MAX_ROWS:
@@ -61,7 +69,8 @@ def money(value, location):
 
 
 def label(value, name, location):
-    if not value or len(value) > 200 or any(ord(char) < 32 for char in value):
+    invalid = any(ord(char) < 32 or char in "\ufffe\uffff" for char in value)
+    if not value or len(value) > 200 or invalid:
         raise InputError(f"{location}: {name} needs 1–200 printable characters")
     return value
 
@@ -86,6 +95,7 @@ def load_expenses(path):
             label(row["description"], "description", location),
             label(row["category"], "category", location),
             money(row["amount"], location),
+            label(row.get("cost_center") or DEFAULT_CENTER, "cost center", location),
         ))
     if not expenses:
         raise InputError(f"{path}: no expenses found")
@@ -100,22 +110,33 @@ def load_budgets(path):
             raise InputError(f"{location}: month must use YYYY-MM")
         parse_date(row["month"] + "-01", location)
         category = label(row["category"], "category", location)
-        key = (row["month"], category.casefold())
+        center = label(row.get("cost_center") or DEFAULT_CENTER, "cost center", location)
+        key = (row["month"], category.casefold(), center.casefold())
         if key in seen:
-            raise InputError(f"{location}: duplicate month/category budget")
+            raise InputError(f"{location}: duplicate month/category/cost-center budget")
         seen.add(key)
         amount = money(row["amount"], location)
         if amount < 0:
             raise InputError(f"{location}: budget cannot be negative")
-        budgets.append(Budget(row["month"], category, amount))
+        budgets.append(Budget(row["month"], category, amount, center))
     if not budgets:
         raise InputError(f"{path}: no budgets found")
     return budgets
 
 
+def label_ids(items, attribute):
+    spellings = {}
+    for item in items:
+        value = getattr(item, attribute)
+        previous = spellings.setdefault(value.casefold(), value)
+        if previous != value:
+            raise InputError(f"inconsistent {attribute} spelling: {previous!r} and {value!r}")
+    return {value: index for index, value in enumerate(sorted(spellings.values(), key=str.casefold), 1)}
+
+
 def put(sheet, row, column, value):
     cell = sheet.cell(row, column, value)
-    # Untrusted CSV text must not become an Excel formula.
+    # CSV text must stay text, including values beginning with '='.
     if isinstance(value, str):
         cell.data_type = "s"
     return cell
@@ -124,100 +145,144 @@ def put(sheet, row, column, value):
 def setup_sheet(book, name, title, headers, widths):
     sheet = book.create_sheet(name)
     sheet.sheet_view.showGridLines = False
-    sheet.freeze_panes = "C6"
     sheet.sheet_properties.pageSetUpPr.fitToPage = True
     sheet.page_setup.orientation = "landscape"
     sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
     sheet.page_setup.fitToWidth = 1
     sheet.page_setup.fitToHeight = 0
-    sheet.print_title_rows = "1:5"
+    sheet.page_margins = PageMargins(left=0.25, right=0.25, top=0.25, bottom=0.25)
     sheet.column_dimensions["A"].width = 2
     put(sheet, 2, 2, title)
     put(sheet, 3, 2, name)
-    sheet["B2"].font = Font(name="Helvetica Neue", size=14, bold=True, color="233B50")
     sheet.row_dimensions[2].height = 24
-    for index, (header, width) in enumerate(zip(headers, widths), 2):
-        cell = put(sheet, 5, index, header)
-        cell.fill = PatternFill("solid", fgColor="F2F2F2")
-        cell.font = Font(name="Helvetica Neue", size=10, bold=True, color="233B50")
+    for column, (header, width) in enumerate(zip(headers, widths), 2):
+        cell = put(sheet, 5, column, header)
+        if header:
+            cell.fill = PatternFill("solid", fgColor="F2F2F2")
         sheet.column_dimensions[cell.column_letter].width = width
-        sheet.cell(2, index).border = Border(bottom=Side(style="thin", color="233B50"))
+        sheet.cell(2, column).border = Border(bottom=Side(style="thin", color="CDD6DD"))
     return sheet
 
 
-def category_criterion(reference):
-    # SUMIF treats '*' and '?' as wildcards; categories must match literally.
-    return f'"="&SUBSTITUTE(SUBSTITUTE(SUBSTITUTE({reference},"~","~~"),"*","~*"),"?","~?")'
+def expense_sum(ranges, **criteria):
+    arguments = [ranges["amount"]]
+    for field, reference in criteria.items():
+        arguments.extend([ranges[field], reference])
+    return '=ROUND(SUMIFS(' + ','.join(arguments) + '),2)'
 
 
-def create_report(expenses, budgets, currency, output):
-    labels = {}
-    for item in [*expenses, *budgets]:
-        previous = labels.setdefault(item.category.casefold(), item.category)
-        if previous != item.category:
-            raise InputError(f"inconsistent category spelling: {previous!r} and {item.category!r}")
-    book = Workbook()
-    book.remove(book.active)
-    book.calculation = CalcProperties(calcMode="autoNoTable", fullCalcOnLoad=True,
-                                      iterate=True, iterateCount=100, iterateDelta=0.001)
-    summary = setup_sheet(book, "Summary", f"Expense report · {currency}",
-                          ["Month", "Expenses", "", "Category", "Expenses"], [15, 19, 4, 28, 19])
-    transactions = setup_sheet(book, "Transactions", f"Recorded expenses · {currency}",
-                               ["Date", "Description", "Category", "Amount", "Month"], [15, 48, 28, 19, 15])
-    for row, expense in enumerate(expenses, 6):
-        values = [expense.day, expense.description, expense.category,
-                  float(expense.amount), expense.day.strftime("%Y-%m")]
+def write_transactions(book, expenses, currency, category_ids, center_ids):
+    sheet = setup_sheet(book, "Transactions", f"Recorded expenses ({currency})",
+                        ["Date", "Description", "Category", "Amount", "Month", "Category ID", "Cost center", "Center ID"],
+                        [15, 40, 26, 17, 15, 12, 23, 12])
+    for row, item in enumerate(expenses, DATA_ROW):
+        values = [item.day, item.description, item.category, float(item.amount),
+                  item.day.strftime("%Y-%m"), category_ids[item.category], item.cost_center, center_ids[item.cost_center]]
         for column, value in enumerate(values, 2):
-            put(transactions, row, column, value)
-        transactions.cell(row, 2).number_format = "yyyy-mm-dd"
-        transactions.cell(row, 5).number_format = MONEY_FORMAT
-    last = len(expenses) + 5
-    amounts = f"Transactions!$E$6:$E${last}"
-    months = f"Transactions!$F$6:$F${last}"
-    categories = f"Transactions!$D$6:$D${last}"
+            put(sheet, row, column, value)
+        sheet.cell(row, 2).number_format = "yyyy-mm-dd"
+        sheet.cell(row, 5).number_format = MONEY_FORMAT
+    last = len(expenses) + DATA_ROW - 1
+    sheet.freeze_panes = "E6"
+    sheet.print_title_rows = "1:5"
+    sheet.auto_filter.ref = f"B5:I{last}"
+    sheet.column_dimensions.group("G", hidden=True)
+    sheet.column_dimensions.group("I", hidden=True)
+    return {field: f"Transactions!${column}$6:${column}${last}"
+            for field, column in [("amount", "E"), ("month", "F"), ("category", "G"), ("center", "I")]}
+
+
+def write_summary(book, expenses, ranges, category_ids):
+    sheet = book["Summary"]
     month_names = sorted({item.day.strftime("%Y-%m") for item in expenses})
     category_names = sorted({item.category for item in expenses}, key=str.casefold)
-    for row, month in enumerate(month_names, 6):
-        put(summary, row, 2, month)
-        summary.cell(row, 3, f'=ROUND(SUMIF({months},B{row},{amounts}),2)').number_format = MONEY_FORMAT
-    for row, category in enumerate(category_names, 6):
-        put(summary, row, 5, category)
-        criterion = category_criterion(f"E{row}")
-        summary.cell(row, 6, f'=ROUND(SUMIF({categories},{criterion},{amounts}),2)').number_format = MONEY_FORMAT
-    total_row = max(len(month_names), len(category_names)) + 7
-    put(summary, total_row, 2, "Total")
-    summary.cell(total_row, 3, f"=ROUND(SUM(C6:C{len(month_names) + 5}),2)").number_format = MONEY_FORMAT
-    put(summary, total_row + 2, 2, f"{len(expenses)} transactions · negative amounts are refunds.")
-    put(summary, total_row + 3, 2, "One currency per file. Amounts are shown without conversion.")
-    put(summary, total_row + 4, 2, "Rebuild after adding transactions or changing dates/categories.")
-    transactions.auto_filter.ref = f"B5:F{last}"
-    if budgets:
-        sheet = setup_sheet(book, "Budget", f"Monthly category budgets · {currency}",
-                            ["Month", "Category", "Budget", "Actual", "Remaining", "Status"], [15, 28, 19, 19, 19, 21])
-        actual_keys = {(item.day.strftime("%Y-%m"), item.category) for item in expenses}
-        limits = {(item.month, item.category): item.amount for item in budgets}
-        for row, (month, category) in enumerate(sorted(actual_keys | limits.keys()), 6):
-            put(sheet, row, 2, month)
-            put(sheet, row, 3, category)
-            if (month, category) in limits:
-                put(sheet, row, 4, float(limits[month, category]))
-            sheet.cell(row, 4).fill = PatternFill("solid", fgColor="FFF2CC")
-            criterion = category_criterion(f"C{row}")
-            sheet.cell(row, 5, f'=ROUND(SUMIFS({amounts},{months},B{row},{categories},{criterion}),2)')
-            sheet.cell(row, 6, f'=IF(D{row}="","",ROUND(D{row}-E{row},2))')
-            sheet.cell(row, 7, f'=IF(D{row}="","No budget",IF(F{row}<0,"Over budget","Within budget"))')
-            for column in [4, 5, 6]:
-                sheet.cell(row, column).number_format = MONEY_FORMAT
-        put(sheet, sheet.max_row + 2, 2, "Amber cells are editable budgets. Blank = no budget; zero = a budget of zero.")
+    for row, month in enumerate(month_names, DATA_ROW):
+        put(sheet, row, 2, month)
+        sheet.cell(row, 3, expense_sum(ranges, month=f"B{row}")).number_format = MONEY_FORMAT
+    for row, category in enumerate(category_names, DATA_ROW):
+        put(sheet, row, 5, category)
+        put(sheet, row, 7, category_ids[category])
+        sheet.cell(row, 6, expense_sum(ranges, category=f"G{row}")).number_format = MONEY_FORMAT
+    total_row = max(len(month_names), len(category_names)) + DATA_ROW + 1
+    put(sheet, total_row, 2, "Total")
+    sheet.cell(total_row, 3, f"=SUM(C6:C{len(month_names) + 5})").number_format = MONEY_FORMAT
+    for cell in sheet[total_row][1:3]:
+        cell.border = Border(top=Side(style="thin", color="CDD6DD"))
+    put(sheet, total_row + 2, 2, "Refunds")
+    put(sheet, total_row + 2, 3, "Negative expenses")
+    sheet.column_dimensions.group("G", hidden=True)
+
+
+def write_cost_centers(book, expenses, currency, ranges, center_ids):
+    sheet = setup_sheet(book, "Cost centers", f"Monthly cost-center expenses ({currency})",
+                        ["Month", "Cost center", "Expenses", "Center ID"], [15, 28, 19, 12])
+    keys = sorted({(item.day.strftime("%Y-%m"), item.cost_center) for item in expenses})
+    for row, (month, center) in enumerate(keys, DATA_ROW):
+        put(sheet, row, 2, month)
+        put(sheet, row, 3, center)
+        put(sheet, row, 5, center_ids[center])
+        sheet.cell(row, 4, expense_sum(ranges, month=f"B{row}", center=f"E{row}")).number_format = MONEY_FORMAT
+    sheet.freeze_panes = "D6"
+    sheet.print_title_rows = "1:5"
+    sheet.auto_filter.ref = f"B5:D{len(keys) + 5}"
+    sheet.column_dimensions.group("E", hidden=True)
+
+
+def write_budgets(book, expenses, budgets, currency, ranges, category_ids, center_ids):
+    sheet = setup_sheet(book, "Budget", f"Monthly category budgets ({currency})",
+                        ["Month", "Cost center", "Category", "Budget", "Actual", "Remaining", "Status", "Category ID", "Center ID"],
+                        [15, 23, 26, 17, 17, 17, 19, 12, 12])
+    actual_keys = {(item.day.strftime("%Y-%m"), item.cost_center, item.category) for item in expenses}
+    limits = {(item.month, item.cost_center, item.category): item.amount for item in budgets}
+    for row, (month, center, category) in enumerate(sorted(actual_keys | limits.keys()), DATA_ROW):
+        for column, value in [(2, month), (3, center), (4, category), (9, category_ids[category]), (10, center_ids[center])]:
+            put(sheet, row, column, value)
+        if (month, center, category) in limits:
+            put(sheet, row, 5, float(limits[month, center, category]))
+        sheet.cell(row, 5).fill = PatternFill("solid", fgColor="FFF2CC")
+        sheet.cell(row, 6, expense_sum(ranges, month=f"B{row}", category=f"I{row}", center=f"J{row}"))
+        sheet.cell(row, 7, f'=IF(E{row}="","",ROUND(E{row}-F{row},2))')
+        sheet.cell(row, 8, f'=IF(E{row}="","No budget",IF(G{row}<0,"Over budget","Within budget"))')
+        for column in [5, 6, 7]:
+            sheet.cell(row, column).number_format = MONEY_FORMAT
+    last = sheet.max_row
+    sheet.conditional_formatting.add(f"G6:H{last}", FormulaRule(
+        formula=['AND($E6<>"",$G6<0)'], fill=PatternFill("solid", fgColor="FCE4D6"), font=Font(color="9C0006")))
+    sheet.freeze_panes = "E6"
+    sheet.print_title_rows = "1:5"
+    sheet.auto_filter.ref = f"B5:H{last}"
+    sheet.column_dimensions.group("I", "J", hidden=True)
+
+
+def format_workbook(book):
     for sheet in book:
         for row in sheet:
             for cell in row:
-                if cell.row not in [2, 5]:
-                    cell.font = Font(name="Helvetica Neue", size=10)
-                numeric = cell.data_type in ["n", "f"]
-                cell.alignment = Alignment(vertical="center", horizontal="right" if numeric else "left")
-    book.active = 0
-    # Save beside the destination, then replace it only after a successful write.
+                title = cell.row == 2
+                header = cell.row == 5
+                cell.font = Font(name=FONT, size=14 if title else 10,
+                                 bold=title or header or sheet.cell(cell.row, 2).value == "Total", color="233B50" if title or header else "222222")
+                alignment = "center" if header else "right" if cell.data_type in ["n", "f"] else "left"
+                if sheet.title == "Transactions" and cell.column == 6 and cell.row >= DATA_ROW:
+                    alignment = "center"
+                cell.alignment = Alignment(vertical="center", horizontal=alignment)
+            if row[0].row >= 5:
+                sheet.row_dimensions[row[0].row].height = 14
+        # Long labels stay readable without shrinking the report font.
+        for row in sheet.iter_rows(min_row=DATA_ROW):
+            height = 14
+            for cell in row:
+                if cell.data_type == "s" and cell.value:
+                    width = sheet.column_dimensions[cell.column_letter].width
+                    lines = max(1, (len(cell.value) + int(width) - 1) // int(width))
+                    if lines > 1:
+                        cell.alignment = Alignment(vertical="center", horizontal="left", wrap_text=True)
+                        height = max(height, 14 * lines)
+            sheet.row_dimensions[row[0].row].height = height
+        sheet.print_area = f"B2:{sheet.cell(sheet.max_row, sheet.max_column).coordinate}"
+
+
+def save_report(book, output):
     temporary = None
     try:
         with NamedTemporaryFile(dir=Path(output).parent, suffix=".xlsx", delete=False) as target:
@@ -227,6 +292,27 @@ def create_report(expenses, budgets, currency, output):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def create_report(expenses, budgets, currency, output):
+    items = [*expenses, *budgets]
+    category_ids = label_ids(items, "category")
+    center_ids = label_ids(items, "cost_center")
+    book = Workbook()
+    book.remove(book.active)
+    # These reports have no circular formulas.
+    book.calculation = CalcProperties(calcMode="autoNoTable", fullCalcOnLoad=True, iterate=False)
+    setup_sheet(book, "Summary", f"Expense report ({currency})",
+                ["Month", "Expenses", "", "Category", "Expenses", "Category ID"], [15, 19, 4, 28, 19, 12])
+    ranges = write_transactions(book, expenses, currency, category_ids, center_ids)
+    write_summary(book, expenses, ranges, category_ids)
+    if any(item.cost_center != DEFAULT_CENTER for item in items):
+        write_cost_centers(book, expenses, currency, ranges, center_ids)
+    if budgets:
+        write_budgets(book, expenses, budgets, currency, ranges, category_ids, center_ids)
+    format_workbook(book)
+    book.active = 0
+    save_report(book, output)
 
 
 def main(argv=None):
