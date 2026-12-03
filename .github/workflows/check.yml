@@ -48,7 +48,7 @@ jobs:
           libreoffice --headless --convert-to pdf --outdir sample-report sample-report/calculated/expense-report.xlsx
           pdftoppm -png -scale-to 1600 sample-report/expense-report.pdf sample-report/preview
           python tools/build_demo.py
-          python -c "import base64; from pathlib import Path; [print('REPORT_PREVIEW_' + p.stem + ':' + base64.b64encode(p.read_bytes()).decode()) for p in sorted(Path('sample-report').glob('*.svg'))]"
+          python -c "import base64,gzip; from pathlib import Path; [(lambda n,s: [print('REPORT_PREVIEW_' + n + ':' + str(i//700).zfill(3) + ':' + s[i:i+700]) for i in range(0,len(s),700)])(p.stem,base64.b64encode(gzip.compress(p.read_bytes())).decode()) for p in sorted(Path('sample-report').glob('*.svg'))]"
       - name: Save workbook and previews
         if: runner.os == 'Linux' && matrix.python == '3.13'
         uses: actions/upload-artifact@v7
